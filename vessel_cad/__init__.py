@@ -8,8 +8,18 @@ from .exporter import (
     generate_surface_feature_extract_dict,
 )
 from .params import BottomMixerVesselParams
+from .presets import (
+    IKA_UTE_PRESETS,
+    NOVASEPTIC_GMP_PRESETS,
+    get_hs_preset,
+    get_mag_preset,
+)
 
 __all__ = [
+    "NOVASEPTIC_GMP_PRESETS",
+    "IKA_UTE_PRESETS",
+    "get_mag_preset",
+    "get_hs_preset",
     "BottomMixerVesselParams",
     "BuildResult",
     "build_bottom_mixer_assembly",
