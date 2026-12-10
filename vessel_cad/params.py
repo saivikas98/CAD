@@ -5,39 +5,44 @@ from typing import Literal
 
 
 @dataclass(frozen=True)
-class VesselParams:
+class BottomMixerVesselParams:
     # Vessel (meters)
-    T: float = 0.30
-    H: float = 0.30
+    T: float = 0.60
+    H: float = 0.80
     bottom_type: Literal["elliptical", "flat"] = "elliptical"
 
-    # Impeller (meters / degrees)
-    impeller_type: Literal["PBT", "Rushton", "FBT"] = "PBT"
-    D: float = 0.10
-    C: float = 0.10
-    n_blades: int = 4
-    blade_angle_deg: float = 45.0
-    w_blade: float = 0.020
-    t_blade: float = 0.003
-    d_hub: float = 0.025
-    h_hub: float = 0.020
+    # Bottom-Mount Magnetic Mixer (meters / degrees)
+    enable_mag: bool = True
+    mag_radial_offset: float = 0.0
+    mag_angle_deg: float = 0.0
+    mag_D: float = 0.14
+    mag_n_blades: int = 6
+    mag_blade_angle_deg: float = 30.0
+    mag_w_blade: float = 0.028
+    mag_t_blade: float = 0.003
+    mag_d_hub: float = 0.060
+    mag_h_hub: float = 0.036
+    mag_clearance: float = 0.015
+    mag_base_d: float = 0.090
+    mag_base_h: float = 0.012
+    mag_rpm: float = 300.0
 
-    # Shaft
-    shaft_mount: Literal["top", "bottom", "none"] = "top"
-    d_shaft: float = 0.016
-
-    # Baffles
-    use_baffles: bool = True
-    n_baffles: int = 4
-    baffle_width: float = 0.030
-    baffle_thick: float = 0.004
-    baffle_wall_gap: float = 0.006
-
-    # Rotating zone (MRF / AMI)
-    auto_mrf: bool = True
-    mrf_radius: float = 0.082
-    mrf_z_min: float = 0.075
-    mrf_z_max: float = 0.125
+    # Bottom-Mount High-Shear Rotor-Stator Mixer (meters / degrees)
+    enable_hs: bool = True
+    hs_radial_offset: float = 0.16
+    hs_angle_deg: float = 0.0
+    hs_d_rotor: float = 0.070
+    hs_h_rotor: float = 0.032
+    hs_n_rotor_blades: int = 4
+    hs_t_rotor_blade: float = 0.003
+    hs_gap: float = 0.004
+    hs_stator_thick: float = 0.005
+    hs_n_stator_slots: int = 12
+    hs_slot_ratio: float = 0.55
+    hs_clearance: float = 0.018
+    hs_base_d: float = 0.100
+    hs_base_h: float = 0.014
+    hs_rpm: float = 3000.0
 
     # Tessellation
     lin_tol: float = 2e-4
@@ -51,46 +56,50 @@ class VesselParams:
     def dish_depth(self) -> float:
         return (self.T / 4.0) if self.bottom_type == "elliptical" else 0.0
 
+    def z_dish_at_r(self, r: float) -> float:
+        if self.bottom_type == "flat":
+            return 0.0
+        ratio = min(abs(r) / self.R, 0.9999)
+        return self.dish_depth * (1.0 - math.sqrt(max(0.0, 1.0 - ratio * ratio)))
+
     def liquid_volume_m3(self) -> float:
-        """Analytical fluid volume (cylinder + optional 2:1 semi-ellipsoidal head)."""
         return math.pi * (self.R ** 2) * (self.H - self.dish_depth / 3.0)
 
-    def dimensionless_ratios(self) -> dict[str, float]:
-        return {
-            "D/T": self.D / self.T,
-            "H/T": self.H / self.T,
-            "C/T": self.C / self.T,
-            "C/D": self.C / self.D,
-            "W/D": self.w_blade / self.D,
-            "B/T": (self.baffle_width / self.T) if self.use_baffles else 0.0,
-        }
-
-    def effective_blade_height(self) -> float:
-        if self.impeller_type == "PBT":
-            rad = math.radians(self.blade_angle_deg)
-            return self.w_blade * math.cos(rad) + self.t_blade * math.sin(rad)
-        return self.w_blade
+    def hs_stator_od(self) -> float:
+        return self.hs_d_rotor + 2.0 * (self.hs_gap + self.hs_stator_thick)
 
     def validate(self) -> None:
-        if self.T <= 0 or self.H <= 0 or self.D <= 0:
-            raise ValueError("T, H, and D must be strictly positive.")
-        if self.H <= self.dish_depth + 0.05 * self.T:
-            raise ValueError(
-                f"Liquid height H ({self.H:.4f} m) must exceed bottom dish depth "
-                f"({self.dish_depth:.4f} m) by at least 5% of T."
-            )
-        if self.D >= 0.92 * self.T:
-            raise ValueError("Impeller diameter D is too close to vessel diameter T.")
-        if self.d_hub >= 0.70 * self.D:
-            raise ValueError("Hub diameter must be smaller than 70% of impeller diameter D.")
-        if self.shaft_mount != "none" and self.d_shaft > self.d_hub:
-            raise ValueError("Shaft diameter cannot exceed hub diameter.")
-        if self.use_baffles:
-            r_baffle_in = self.R - self.baffle_wall_gap - self.baffle_width
-            if r_baffle_in <= self.D / 2.0 + 0.004:
+        if self.T <= 0 or self.H <= 0:
+            raise ValueError("Vessel T and H must be positive.")
+        if self.H <= self.dish_depth + 0.10 * self.T:
+            raise ValueError("Liquid height H must exceed bottom dish depth by at least 10% of T.")
+        if not self.enable_mag and not self.enable_hs:
+            raise ValueError("Enable at least one mixer (magnetic or high-shear).")
+
+        if self.enable_mag:
+            if self.mag_radial_offset + self.mag_D / 2.0 >= self.R - 0.015:
+                raise ValueError("Magnetic mixer exceeds vessel wall clearance. Reduce offset or D.")
+            if self.mag_d_hub >= 0.75 * self.mag_D:
+                raise ValueError("Magnetic mixer hub diameter must be < 75% of impeller diameter.")
+
+        if self.enable_hs:
+            r_hs_out = self.hs_stator_od() / 2.0
+            if self.hs_radial_offset + r_hs_out >= self.R - 0.015:
+                raise ValueError("High-shear stator exceeds vessel wall clearance. Reduce offset or diameter.")
+            if self.hs_gap < 0.0015:
+                raise ValueError("High-shear rotor-stator gap must be >= 1.5 mm for snappyHexMesh MRF.")
+
+        if self.enable_mag and self.enable_hs:
+            mx = self.mag_radial_offset * math.cos(math.radians(self.mag_angle_deg))
+            my = self.mag_radial_offset * math.sin(math.radians(self.mag_angle_deg))
+            hx = self.hs_radial_offset * math.cos(math.radians(self.hs_angle_deg))
+            hy = self.hs_radial_offset * math.sin(math.radians(self.hs_angle_deg))
+            dist = math.hypot(mx - hx, my - hy)
+            min_sep = (self.mag_D / 2.0) + (self.hs_stator_od() / 2.0) + 0.015
+            if dist < min_sep:
                 raise ValueError(
-                    "Baffles collide with or are too close to the impeller tip. "
-                    "Reduce D or baffle width."
+                    f"Magnetic and high-shear mixers are too close (center distance {dist*1000:.1f} mm "
+                    f"< required {min_sep*1000:.1f} mm). Increase radial offset or angular separation."
                 )
 
     def cache_key(self) -> str:
