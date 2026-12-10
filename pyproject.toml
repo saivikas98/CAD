@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openfoam-vessel-cad"
+version = "0.1.0"
+description = "Parametric stirred vessel and impeller STL generator for OpenFOAM"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "streamlit>=1.36.0",
+    "cadquery>=2.4.0",
+    "numpy>=1.26.0",
+    "plotly>=5.22.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["vessel_cad*"]
