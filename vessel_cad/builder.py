@@ -40,61 +40,116 @@ def _split_vessel_patches(
     return tris[valid & ~is_top], tris[is_top]
 
 
-def _build_magnetic_mixer(p: BottomMixerVesselParams):
-    """Builds bottom-mount magnetic impeller, stationary weld-plate/post, and MRF cylinder."""
-    cx = p.mag_radial_offset * math.cos(math.radians(p.mag_angle_deg))
-    cy = p.mag_radial_offset * math.sin(math.radians(p.mag_angle_deg))
-    z_local = p.z_dish_at_r(p.mag_radial_offset)
-    z_imp_center = z_local + p.mag_clearance + p.mag_h_hub / 2.0
+def _build_swept_hydrofoil_blade(p: BottomMixerVesselParams, z_blade_mid: float) -> cq.Workplane:
+    """4-station multi-section loft forming a NovAseptic-style swept, twisted hydrofoil blade."""
+    r_hub = p.mag_d_hub / 2.0
+    r_tip = p.mag_D / 2.0
+    r_root = 0.78 * r_hub
+    span = r_tip - r_root
 
-    # Stationary bottom weld-plate + short bearing post (protrudes slightly below dish)
+    max_chord = min(0.68 * p.mag_h_head, 0.42 * p.mag_D)
+    t0 = max(p.mag_t_blade, 0.002)
+
+    stations = [
+        (0.00, 0.56, 1.25, +12.0,  0.00, -0.02),
+        (0.38, 0.88, 1.05,  +4.0, -0.08,  0.00),
+        (0.76, 1.00, 0.90,  -4.0, -0.18, +0.02),
+        (1.00, 0.58, 0.75,  -9.0, -0.24, +0.03),
+    ]
+
+    wires = []
+    for frac, c_rat, t_rat, dpitch, sw_rat, z_rat in stations:
+        r_i = r_root + frac * span
+        chord_i = max(t0 * 2.2, c_rat * max_chord)
+        thick_i = max(0.0018, t_rat * t0)
+        pitch_i = max(10.0, min(75.0, p.mag_blade_angle_deg + dpitch))
+        sweep_y = sw_rat * max_chord
+        z_i = z_blade_mid + z_rat * p.mag_h_head
+
+        wire = (
+            cq.Workplane("YZ")
+            .transformed(offset=(sweep_y, z_i, r_i), rotate=(0.0, 0.0, pitch_i))
+            .slot2D(chord_i, thick_i)
+            .val()
+        )
+        wires.append(wire)
+
+    blade_solid = cq.Solid.makeLoft(wires, ruled=False)
+    return cq.Workplane("XY").newObject([blade_solid])
+
+
+def _build_novaseptic_magnetic_mixer(p: BottomMixerVesselParams):
+    """Builds NovAseptic GMP bottom-mount magnetic mixer + MRF zone at (cx, cy)."""
+    cx, cy = p.mag_xy()
+    z_local = p.z_dish_at_r(abs(p.mag_radial_offset))
+
+    # 1. Stationary welded tank plate (GM#/33) + inner bearing pedestal
     z_base_bot = z_local - 0.02 * p.T
     z_base_top = z_local + p.mag_base_h
-    base_plate = (
+    tank_plate = (
         cq.Workplane("XY")
         .circle(p.mag_base_d / 2.0)
         .extrude(z_base_top - z_base_bot)
         .translate((cx, cy, z_base_bot))
     )
-    post = (
+    pedestal_r = min(0.40 * (p.mag_d_hub / 2.0), 0.35 * (p.mag_base_d / 2.0))
+    pedestal_top = z_base_top + p.mag_clearance + 0.15 * p.mag_h_head
+    pedestal = (
         cq.Workplane("XY")
-        .circle(p.mag_d_hub * 0.22)
-        .extrude(z_imp_center - z_base_bot)
+        .circle(pedestal_r)
+        .extrude(pedestal_top - z_base_bot)
         .translate((cx, cy, z_base_bot))
     )
-    mag_base = base_plate.union(post)
+    mag_base = tank_plate.union(pedestal)
 
-    # Rotating magnetic impeller (closed hub + radial/pitched blades)
-    hub = (
-        cq.Workplane("XY")
-        .circle(p.mag_d_hub / 2.0)
-        .extrude(p.mag_h_hub)
-        .translate((0, 0, -p.mag_h_hub / 2.0))
-    )
-    imp = hub
-    r_start = 0.85 * (p.mag_d_hub / 2.0)
-    blade_len = (p.mag_D / 2.0) - r_start
-    base_blade = (
-        cq.Workplane("XY")
-        .box(blade_len, p.mag_t_blade, p.mag_w_blade, centered=(False, True, True))
-        .rotate((0, 0, 0), (1, 0, 0), p.mag_blade_angle_deg)
-        .translate((r_start, 0, 0))
-    )
+    # 2. Stepped conical magnet rotor hub + central retention nose cap
+    z_head_bot = z_base_top + p.mag_clearance
+    H_h = p.mag_h_head
+    r_hub = p.mag_d_hub / 2.0
+
+    profile_pts = [
+        (0.0, 0.0),
+        (r_hub, 0.0),
+        (r_hub, 0.36 * H_h),
+        (0.88 * r_hub, 0.42 * H_h),
+        (0.88 * r_hub, 0.56 * H_h),
+        (0.56 * r_hub, 0.76 * H_h),
+        (0.36 * r_hub, 0.79 * H_h),
+        (0.32 * r_hub, 0.88 * H_h),
+        (0.16 * r_hub, 0.97 * H_h),
+        (0.0, H_h),
+    ]
+    hub_wp = cq.Workplane("XZ").moveTo(*profile_pts[0])
+    for pt in profile_pts[1:]:
+        hub_wp = hub_wp.lineTo(*pt)
+    hub = hub_wp.close().revolve(360, (0, 0), (0, 1))
+
+    # 3. Blades
+    z_blade_mid = 0.44 * H_h
+    if p.mag_blade_style == "swept_hydrofoil":
+        base_blade = _build_swept_hydrofoil_blade(p, z_blade_mid)
+    else:
+        r_start = 0.78 * r_hub
+        blade_len = (p.mag_D / 2.0) - r_start
+        w_blade = 0.42 * H_h
+        base_blade = (
+            cq.Workplane("XY")
+            .box(blade_len, p.mag_t_blade, w_blade, centered=(False, True, True))
+            .rotate((0, 0, 0), (1, 0, 0), p.mag_blade_angle_deg)
+            .translate((r_start, 0, z_blade_mid))
+        )
+
+    impeller = hub
     for i in range(p.mag_n_blades):
-        imp = imp.union(base_blade.rotate((0, 0, 0), (0, 0, 1), i * (360.0 / p.mag_n_blades)))
-    imp = imp.translate((cx, cy, z_imp_center))
+        ang = i * (360.0 / p.mag_n_blades)
+        impeller = impeller.union(base_blade.rotate((0, 0, 0), (0, 0, 1), ang))
 
-    # MRF / AMI rotating zone enclosing magnetic impeller cleanly above weld plate
+    impeller = impeller.translate((cx, cy, z_head_bot))
+
+    # 4. MRF / AMI Rotating Zone
     r_mrf = (p.mag_D / 2.0) + max(0.008, 0.08 * p.mag_D)
-    w_eff = (
-        p.mag_w_blade * math.cos(math.radians(p.mag_blade_angle_deg))
-        + p.mag_t_blade * math.sin(math.radians(p.mag_blade_angle_deg))
-    )
-    half_h = max(0.5 * p.mag_h_hub, 0.5 * w_eff) + 0.006
-    z_mrf_bot = max(z_base_top + 0.002, z_imp_center - half_h)
-    z_mrf_top = z_imp_center + half_h
-    if z_mrf_bot >= z_imp_center - 0.5 * p.mag_h_hub:
-        z_mrf_bot = z_base_top + 0.001
+    z_mrf_bot = z_base_top + max(0.002, 0.35 * p.mag_clearance)
+    z_mrf_top = z_head_bot + H_h + max(0.008, 0.12 * H_h)
 
     mrf = (
         cq.Workplane("XY")
@@ -104,21 +159,22 @@ def _build_magnetic_mixer(p: BottomMixerVesselParams):
     )
 
     info = {
-        "origin": (cx, cy, z_imp_center),
+        "model": p.mag_model_name,
+        "origin": (cx, cy, z_head_bot + z_blade_mid),
         "axis": (0.0, 0.0, 1.0),
         "omega": p.mag_rpm * 2.0 * math.pi / 60.0,
         "rpm": p.mag_rpm,
+        "tip_speed": p.mag_tip_speed(),
         "r_mrf": r_mrf,
         "z_mrf": (z_mrf_bot, z_mrf_top),
     }
-    return imp, mag_base, mrf, info
+    return impeller, mag_base, mrf, info
 
 
-def _build_high_shear_mixer(p: BottomMixerVesselParams):
-    """Builds bottom-mount rotor-stator high-shear mixer with MRF zone inside the stator gap."""
-    cx = p.hs_radial_offset * math.cos(math.radians(p.hs_angle_deg))
-    cy = p.hs_radial_offset * math.sin(math.radians(p.hs_angle_deg))
-    z_local = p.z_dish_at_r(p.hs_radial_offset)
+def _build_ika_ute_high_shear_mixer(p: BottomMixerVesselParams):
+    """Builds an IKA ULTRA-TURRAX® UTE bottom-entry rotor-stator disperser at (cx, cy)."""
+    cx, cy = p.hs_xy()
+    z_local = p.z_dish_at_r(abs(p.hs_radial_offset))
     z_rot_bot = z_local + p.hs_clearance
     z_rot_top = z_rot_bot + p.hs_h_rotor
     z_rot_center = 0.5 * (z_rot_bot + z_rot_top)
@@ -127,15 +183,15 @@ def _build_high_shear_mixer(p: BottomMixerVesselParams):
     r_stat_in = r_rot + p.hs_gap
     r_stat_out = r_stat_in + p.hs_stator_thick
 
-    # 1. Rotating inner rotor (central hub + radial high-shear blades)
-    r_hub = 0.35 * r_rot
+    # 1. Rotating inner toothed rotor
+    r_hub = 0.42 * r_rot
     rotor = (
         cq.Workplane("XY")
         .circle(r_hub)
         .extrude(p.hs_h_rotor)
         .translate((0, 0, -p.hs_h_rotor / 2.0))
     )
-    r_start = 0.8 * r_hub
+    r_start = 0.82 * r_hub
     blade_len = r_rot - r_start
     base_blade = (
         cq.Workplane("XY")
@@ -148,26 +204,42 @@ def _build_high_shear_mixer(p: BottomMixerVesselParams):
         )
     rotor = rotor.translate((cx, cy, z_rot_center))
 
-    # 2. Stationary slotted stator cage + bottom mounting flange
+    # 2. Stationary bottom mounting flange + seal neck column + slotted stator cage
     z_base_bot = z_local - 0.02 * p.T
     z_base_top = z_local + p.hs_base_h
     flange = (
         cq.Workplane("XY")
         .circle(max(p.hs_base_d / 2.0, r_stat_out))
         .extrude(z_base_top - z_base_bot)
-        .translate((cx, cy, z_base_bot))
+        .translate((0, 0, z_base_bot))
     )
 
-    h_stator_total = (z_rot_top + 0.006) - z_base_top
+    z_stator_base = z_rot_bot - 0.004
+    neck_r = min(r_stat_out * 0.82, max(r_hub * 1.15, r_stat_in * 0.72))
+    neck = (
+        cq.Workplane("XY")
+        .circle(neck_r)
+        .extrude(z_stator_base - z_base_bot)
+        .translate((0, 0, z_base_bot))
+    )
+
+    stator_floor = (
+        cq.Workplane("XY")
+        .circle(r_stat_out)
+        .extrude(0.005)
+        .translate((0, 0, z_stator_base - 0.003))
+    )
+
+    h_stator_ring = (z_rot_top + 0.005) - z_stator_base
     stator_ring = (
         cq.Workplane("XY")
         .circle(r_stat_out)
         .circle(r_stat_in)
-        .extrude(h_stator_total)
-        .translate((0, 0, z_base_top))
+        .extrude(h_stator_ring)
+        .translate((0, 0, z_stator_base))
     )
 
-    slot_h = max(0.006, p.hs_h_rotor * 0.85)
+    slot_h = max(0.006, p.hs_h_rotor * 0.86)
     slot_z_bot = z_rot_center - slot_h / 2.0
     circ_in = 2.0 * math.pi * r_stat_in
     slot_w = (circ_in / p.hs_n_stator_slots) * p.hs_slot_ratio
@@ -186,14 +258,21 @@ def _build_high_shear_mixer(p: BottomMixerVesselParams):
         cq.Workplane("XY")
         .circle(r_stat_out)
         .circle(r_rot * 0.72)
-        .extrude(0.004)
-        .translate((0, 0, z_base_top + h_stator_total))
+        .extrude(0.005)
+        .translate((0, 0, z_stator_base + h_stator_ring))
     )
-    stator = flange.union(stator_ring.union(top_shroud).translate((cx, cy, 0)))
 
-    # 3. Precision MRF / AMI rotating zone placed strictly in the rotor-stator gap
+    stator = (
+        flange.union(neck)
+        .union(stator_floor)
+        .union(stator_ring)
+        .union(top_shroud)
+        .translate((cx, cy, 0))
+    )
+
+    # 3. Precision MRF / AMI rotating zone strictly inside the rotor-stator shear gap
     r_mrf = r_rot + 0.5 * p.hs_gap
-    z_mrf_bot = max(z_base_top + 0.001, z_rot_bot - 0.002)
+    z_mrf_bot = max(z_stator_base + 0.0025, z_rot_bot - 0.001)
     z_mrf_top = z_rot_top + 0.002
 
     mrf = (
@@ -204,10 +283,12 @@ def _build_high_shear_mixer(p: BottomMixerVesselParams):
     )
 
     info = {
+        "model": p.hs_model_name,
         "origin": (cx, cy, z_rot_center),
         "axis": (0.0, 0.0, 1.0),
         "omega": p.hs_rpm * 2.0 * math.pi / 60.0,
         "rpm": p.hs_rpm,
+        "tip_speed": p.hs_tip_speed(),
         "r_mrf": r_mrf,
         "z_mrf": (z_mrf_bot, z_mrf_top),
         "stator_od": 2.0 * r_stat_out,
@@ -246,7 +327,7 @@ def build_bottom_mixer_assembly(p: BottomMixerVesselParams) -> BuildResult:
     mrf_zones: dict[str, dict[str, Any]] = {}
 
     if p.enable_mag:
-        mag_imp, mag_base, mag_mrf, mag_info = _build_magnetic_mixer(p)
+        mag_imp, mag_base, mag_mrf, mag_info = _build_novaseptic_magnetic_mixer(p)
         shapes["magImpeller"] = mag_imp
         shapes["magBase"] = mag_base
         shapes["rotatingZone_mag"] = mag_mrf
@@ -260,7 +341,7 @@ def build_bottom_mixer_assembly(p: BottomMixerVesselParams) -> BuildResult:
         mrf_zones["MRFZone_mag"] = mag_info
 
     if p.enable_hs:
-        hs_rotor, hs_stator, hs_mrf, hs_info = _build_high_shear_mixer(p)
+        hs_rotor, hs_stator, hs_mrf, hs_info = _build_ika_ute_high_shear_mixer(p)
         shapes["hsRotor"] = hs_rotor
         shapes["hsStator"] = hs_stator
         shapes["rotatingZone_hs"] = hs_mrf
@@ -279,11 +360,17 @@ def build_bottom_mixer_assembly(p: BottomMixerVesselParams) -> BuildResult:
         for fname, regions in stl_parts.items()
     }
 
+    mx, my = p.mag_xy()
+    hx, hy = p.hs_xy()
+
     metadata = {
         "volume_m3": p.liquid_volume_m3(),
         "volume_L": p.liquid_volume_m3() * 1000.0,
         "location_in_mesh": location_in_mesh,
         "mrf_zones": mrf_zones,
+        "mag_xy_mm": (mx * 1000.0, my * 1000.0),
+        "hs_xy_mm": (hx * 1000.0, hy * 1000.0),
+        "center_distance_mm": math.hypot(mx - hx, my - hy) * 1000.0,
         "block_bounds": {
             "xmin": -R * 1.15,
             "xmax": R * 1.15,
@@ -295,6 +382,11 @@ def build_bottom_mixer_assembly(p: BottomMixerVesselParams) -> BuildResult:
         "triangle_counts": tri_counts,
         "enable_mag": p.enable_mag,
         "enable_hs": p.enable_hs,
+        "mag_model_name": p.mag_model_name,
+        "hs_model_name": p.hs_model_name,
+        "mag_tip_speed": p.mag_tip_speed() if p.enable_mag else 0.0,
+        "hs_tip_speed": p.hs_tip_speed() if p.enable_hs else 0.0,
+        "hs_stator_od_mm": p.hs_stator_od() * 1000.0,
     }
 
     return BuildResult(params=p, shapes=shapes, stl_parts=stl_parts, metadata=metadata)
