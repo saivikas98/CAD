@@ -10,7 +10,6 @@ from .builder import BuildResult
 
 
 def build_ascii_stl(regions: list[tuple[str, np.ndarray, np.ndarray]]) -> bytes:
-    """Writes one or more named OpenFOAM solid patches into a single ASCII STL byte buffer."""
     lines: list[str] = []
     for patch_name, verts, tris in regions:
         v0 = verts[tris[:, 0]]
@@ -19,7 +18,6 @@ def build_ascii_stl(regions: list[tuple[str, np.ndarray, np.ndarray]]) -> bytes:
         normals = np.cross(v1 - v0, v2 - v0)
         mags = np.linalg.norm(normals, axis=1)
         valid = mags > 1e-18
-
         normals = normals[valid] / mags[valid, None]
         v0, v1, v2 = v0[valid], v1[valid], v2[valid]
 
@@ -35,7 +33,6 @@ def build_ascii_stl(regions: list[tuple[str, np.ndarray, np.ndarray]]) -> bytes:
                 f"  endfacet\n"
             )
         lines.append(f"endsolid {patch_name}\n")
-
     return "".join(lines).encode("ascii")
 
 
@@ -45,7 +42,6 @@ def generate_block_mesh_dict(meta: dict, cells_per_diameter: int = 24) -> str:
     dz = b["zmax"] - b["zmin"]
     nx = max(12, int(round(cells_per_diameter * 1.15)))
     nz = max(12, int(round(nx * (dz / dx))))
-
     return f"""FoamFile
 {{
     version     2.0;
@@ -96,116 +92,98 @@ mergePatchPairs ();
 """
 
 
-def generate_surface_feature_extract_dict(has_baffles: bool, has_shaft: bool) -> str:
-    stls = ["vessel.stl", "impeller.stl"]
-    if has_shaft:
-        stls.append("shaft.stl")
-    if has_baffles:
-        stls.append("baffles.stl")
+def generate_surface_feature_extract_dict(meta: dict) -> str:
+    stls = ["vessel.stl"]
+    if meta["enable_mag"]:
+        stls.extend(["magImpeller.stl", "magBase.stl"])
+    if meta["enable_hs"]:
+        stls.extend(["hsRotor.stl", "hsStator.stl"])
 
-    entries = []
+    blocks = []
     for stl in stls:
-        entries.append(
+        blocks.append(
             f"""{stl}
 {{
     extractionMethod    extractFromSurface;
-    extractFromSurfaceCoeffs
-    {{
-        includedAngle   150;
-    }}
+    extractFromSurfaceCoeffs {{ includedAngle 150; }}
     writeObj            no;
 }}"""
         )
+    header = (
+        "FoamFile\n{\n    version     2.0;\n    format      ascii;\n"
+        "    class       dictionary;\n    object      surfaceFeatureExtractDict;\n}\n\n"
+    )
+    return header + "\n\n".join(blocks) + "\n"
 
-    body = "\n\n".join(entries)
-    return f"""FoamFile
+
+def generate_mrf_properties(meta: dict) -> str:
+    blocks = []
+    for zone_name, info in meta["mrf_zones"].items():
+        ox, oy, oz = info["origin"]
+        ax, ay, az = info["axis"]
+        blocks.append(
+            f"""{zone_name}
 {{
-    version     2.0;
-    format      ascii;
-    class       dictionary;
-    object      surfaceFeatureExtractDict;
-}}
-
-{body}
-"""
+    cellZone    {zone_name};
+    active      true;
+    nonRotatingPatches (vesselWall liquidSurface magBase hsStator);
+    origin      ({ox:.6f} {oy:.6f} {oz:.6f});
+    axis        ({ax:.1f} {ay:.1f} {az:.1f});
+    omega       {info['omega']:.4f}; // {info['rpm']:.0f} RPM
+}}"""
+        )
+    header = (
+        "FoamFile\n{\n    version     2.0;\n    format      ascii;\n"
+        "    class       dictionary;\n    object      MRFProperties;\n}\n\n"
+    )
+    return header + "\n\n".join(blocks) + "\n"
 
 
 def generate_snappy_snippet(meta: dict) -> str:
     lx, ly, lz = meta["location_in_mesh"]
-    shaft_geom = (
-        "    shaft.stl       { type triSurfaceMesh; name shaft; }\n"
-        if meta["has_shaft"]
-        else ""
-    )
-    baffle_geom = (
-        "    baffles.stl     { type triSurfaceMesh; name baffles; }\n"
-        if meta["has_baffles"]
-        else ""
-    )
-    return f"""// Key geometry & cellZone blocks for system/snappyHexMeshDict
-geometry
-{{
-    vessel.stl
-    {{
-        type triSurfaceMesh;
-        name vessel;
-        regions
-        {{
-            vesselWall    {{ name vesselWall; }}
-            liquidSurface {{ name liquidSurface; }}
-        }}
-    }}
-    impeller.stl    {{ type triSurfaceMesh; name impeller; }}
-{shaft_geom}{baffle_geom}    rotatingZone.stl {{ type triSurfaceMesh; name rotatingZone; }}
-}};
+    geom_lines = [
+        "    vessel.stl\n    {\n        type triSurfaceMesh;\n        name vessel;\n"
+        "        regions { vesselWall { name vesselWall; } liquidSurface { name liquidSurface; } }\n    }"
+    ]
+    zone_lines = []
+    if meta["enable_mag"]:
+        geom_lines.append("    magImpeller.stl      { type triSurfaceMesh; name magImpeller; }")
+        geom_lines.append("    magBase.stl          { type triSurfaceMesh; name magBase; }")
+        geom_lines.append("    rotatingZone_mag.stl { type triSurfaceMesh; name rotatingZone_mag; }")
+        zone_lines.append(
+            "    rotatingZone_mag { level (2 2); cellZone MRFZone_mag; faceZone MRFZone_mag_faces; cellZoneInside inside; }"
+        )
+    if meta["enable_hs"]:
+        geom_lines.append("    hsRotor.stl          { type triSurfaceMesh; name hsRotor; }")
+        geom_lines.append("    hsStator.stl         { type triSurfaceMesh; name hsStator; }")
+        geom_lines.append("    rotatingZone_hs.stl  { type triSurfaceMesh; name rotatingZone_hs; }")
+        zone_lines.append(
+            "    rotatingZone_hs  { level (3 3); cellZone MRFZone_hs; faceZone MRFZone_hs_faces; cellZoneInside inside; }"
+        )
 
-// Inside castellatedMeshControls:
-locationInMesh ({lx:.6f} {ly:.6f} {lz:.6f});
-
-// Assign MRF cellZone inside refinementSurfaces:
-rotatingZone
-{{
-    level (2 2);
-    cellZone MRFZone;
-    faceZone MRFZoneFaces;
-    cellZoneInside inside;
-}}
-"""
+    return (
+        "// Key geometry & cellZone blocks for system/snappyHexMeshDict\n"
+        "geometry\n{\n"
+        + "\n".join(geom_lines)
+        + "\n};\n\n"
+        + f"// Inside castellatedMeshControls:\nlocationInMesh ({lx:.6f} {ly:.6f} {lz:.6f});\n\n"
+        + "// Inside refinementSurfaces:\n"
+        + "\n".join(zone_lines)
+        + "\n"
+    )
 
 
 def build_openfoam_zip(result: BuildResult, include_step: bool = False) -> bytes:
-    """Bundles STLs, OpenFOAM dicts, reference notes, and optional STEP files into a ZIP."""
     meta = result.metadata
     buf = io.BytesIO()
-
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for fname, regions in result.stl_parts.items():
             zf.writestr(f"constant/triSurface/{fname}", build_ascii_stl(regions))
 
         zf.writestr("system/blockMeshDict", generate_block_mesh_dict(meta))
-        zf.writestr(
-            "system/surfaceFeatureExtractDict",
-            generate_surface_feature_extract_dict(meta["has_baffles"], meta["has_shaft"]),
-        )
+        zf.writestr("system/surfaceFeatureExtractDict", generate_surface_feature_extract_dict(meta))
+        zf.writestr("constant/MRFProperties", generate_mrf_properties(meta))
         zf.writestr("snappyHexMesh_snippet.txt", generate_snappy_snippet(meta))
-
-        lx, ly, lz = meta["location_in_mesh"]
-        ref_txt = (
-            f"OpenFOAM Vessel & Impeller CAD Reference\n"
-            f"========================================\n"
-            f"Liquid Volume : {meta['volume_L']:.3f} L ({meta['volume_m3']:.6f} m^3)\n"
-            f"MRF Cylinder  : r = {meta['mrf_r']:.5f} m, z in [{meta['mrf_z_min']:.5f}, {meta['mrf_z_max']:.5f}] m\n"
-            f"locationInMesh: ({lx:.6f} {ly:.6f} {lz:.6f})\n\n"
-            f"Quick Verification Commands:\n"
-            f"  surfaceCheck constant/triSurface/vessel.stl\n"
-            f"  surfaceCheck constant/triSurface/impeller.stl\n"
-            f"  surfaceCheck constant/triSurface/rotatingZone.stl\n"
-            f"  blockMesh\n"
-            f"  surfaceFeatureExtract\n"
-            f"  snappyHexMesh -overwrite\n"
-            f"  checkMesh\n"
-        )
-        zf.writestr("openfoam_mesh_reference.txt", ref_txt)
 
         if include_step:
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -213,5 +191,4 @@ def build_openfoam_zip(result: BuildResult, include_step: bool = False) -> bytes
                     step_path = os.path.join(tmpdir, f"{name}.step")
                     cq.exporters.export(shape, step_path)
                     zf.write(step_path, arcname=f"cad_step/{name}.step")
-
     return buf.getvalue()
